@@ -1,6 +1,7 @@
 {
   "name": "auth-service",
   "version": "1.0.0",
+  "license": "MIT",
   "description": "A JWT auth microservice with refresh-token rotation, rate-limited login, and an explicit OWASP checklist applied.",
   "type": "module",
   "private": true,
