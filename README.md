@@ -43,7 +43,7 @@ curl -X POST localhost:3000/logout -H 'content-type: application/json' \
 ## Security decisions (the point of this project)
 
 - **Password hashing**: argon2id, not bcrypt — the OWASP-recommended default for new projects, resistant to GPU cracking.
-- **Refresh-token rotation with reuse detection**: every `/refresh` call revokes the token it was given and issues a new one. If a revoked (already-rotated) token is presented again, refresh fails — the signal a real system would use to flag the token family as compromised and force re-login.
+- **Refresh-token rotation with reuse detection**: every `/refresh` call revokes the token it was given and issues a new one. If an already-rotated token is presented again, someone else holds a copy, so **all of that user's refresh tokens are deleted** and they must log in again. Access tokens already issued stay valid until they expire (15 min by default).
 - **Refresh tokens stored hashed**: the database only ever holds a SHA-256 hash of the refresh token, never the token itself, so a DB leak doesn't hand out working credentials the way a plaintext-token leak would.
 - **User enumeration resistance on login**: wrong-password and no-such-user return the identical `401 invalid email or password`, and the password verify call always runs (against a dummy hash if the user doesn't exist) so the two cases take about the same time.
 - **Rate limiting**: `/login` is limited to `LOGIN_RATE_LIMIT_MAX` attempts per `LOGIN_RATE_LIMIT_WINDOW_MS` per IP (default 5/min) to slow down credential stuffing / brute force.
@@ -61,7 +61,7 @@ npm run build && npm start &
 SMOKE_BASE_URL=http://localhost:3000 npm test
 ```
 
-The smoke test covers: register, duplicate-email rejection, wrong-password vs unknown-email returning identical errors, protected-route auth, refresh rotation, rejection of a reused (rotated-out) refresh token, and logout revocation.
+The smoke test covers: register, duplicate-email rejection, wrong-password vs unknown-email returning identical errors, protected-route auth, refresh rotation, reuse of a rotated token ending every session, logout (without affecting other sessions), and parallel refreshes of one token. It logs in more often than the default rate limit allows, so start the server with `LOGIN_RATE_LIMIT_MAX=1000` when testing.
 
 ## Deploying
 
@@ -70,5 +70,5 @@ Target: the same VPS as `deploy-pipeline`, or Fly.io. Requires a real Postgres i
 ## What this project intentionally does not do
 
 - No email verification or password reset flow — registration is immediate, which is fine for a demo but not production-ready as-is.
-- No refresh-token family tracking beyond single-token reuse detection (a fuller implementation would revoke the entire token family on detected reuse, not just the one token).
+- No per-device token families: detected reuse signs the user out on every device, not just the one whose token leaked.
 - No OAuth/social login — email+password only, to keep the auth mechanics themselves the focus.

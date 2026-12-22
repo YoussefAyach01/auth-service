@@ -29,6 +29,54 @@ async function requireAuth(request: FastifyRequest, reply: FastifyReply) {
   }
 }
 
+/**
+ * Swaps a refresh token for a new one, or returns null if it can't be used.
+ * A token that was already rotated means two parties hold it, so every refresh
+ * token of that user is deleted and they have to log in again.
+ */
+async function rotateRefreshToken(tokenHash: string) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Lock the user row first, so parallel refreshes run one at a time.
+    const users = await client.query(
+      `SELECT id, email FROM users
+       WHERE id = (SELECT user_id FROM refresh_tokens WHERE token_hash = $1)
+       FOR UPDATE`,
+      [tokenHash],
+    );
+    const user = users.rows[0] as { id: number; email: string } | undefined;
+    const tokens = await client.query(
+      'SELECT id, expires_at, revoked_at FROM refresh_tokens WHERE token_hash = $1',
+      [tokenHash],
+    );
+    const record = tokens.rows[0] as
+      | { id: number; expires_at: Date; revoked_at: Date | null }
+      | undefined;
+
+    let session: { userId: number; email: string; refreshToken: string } | null = null;
+    if (user && record?.revoked_at) {
+      await client.query('DELETE FROM refresh_tokens WHERE user_id = $1', [user.id]);
+    } else if (user && record && record.expires_at >= new Date()) {
+      await client.query('UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1', [record.id]);
+      const next = generateRefreshToken();
+      const expiresAt = new Date(Date.now() + config.refreshTokenTtlDays * 86_400_000);
+      await client.query(
+        'INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)',
+        [user.id, next.hash, expiresAt],
+      );
+      session = { userId: user.id, email: user.email, refreshToken: next.token };
+    }
+    await client.query('COMMIT');
+    return session;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/health', async () => ({ status: 'ok' }));
 
@@ -96,35 +144,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(400).send({ error: 'invalid refresh token' });
     }
     const providedHash = hashRefreshToken(parsed.data.refreshToken);
-
-    const { rows } = await pool.query(
-      `SELECT rt.id, rt.user_id, rt.expires_at, rt.revoked_at, u.email
-       FROM refresh_tokens rt
-       JOIN users u ON u.id = rt.user_id
-       WHERE rt.token_hash = $1`,
-      [providedHash],
-    );
-    const record = rows[0] as
-      | { id: number; user_id: number; expires_at: Date; revoked_at: Date | null; email: string }
-      | undefined;
-
-    if (!record || record.revoked_at || record.expires_at < new Date()) {
+    const session = await rotateRefreshToken(providedHash);
+    if (!session) {
       return reply.code(401).send({ error: 'invalid refresh token' });
     }
 
-    // Rotation: revoke the used token and issue a new one, so a stolen (and
-    // later replayed) refresh token can't be used twice without detection.
-    await pool.query('UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1', [record.id]);
-
-    const newRefresh = generateRefreshToken();
-    const expiresAt = new Date(Date.now() + config.refreshTokenTtlDays * 86_400_000);
-    await pool.query(
-      'INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)',
-      [record.user_id, newRefresh.hash, expiresAt],
-    );
-
-    const accessToken = signAccessToken({ sub: record.user_id, email: record.email });
-    return reply.send({ accessToken, refreshToken: newRefresh.token });
+    const accessToken = signAccessToken({ sub: session.userId, email: session.email });
+    return reply.send({ accessToken, refreshToken: session.refreshToken });
   });
 
   app.post('/logout', async (request, reply) => {
@@ -133,10 +159,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(400).send({ error: 'invalid refresh token' });
     }
     const providedHash = hashRefreshToken(parsed.data.refreshToken);
-    await pool.query(
-      'UPDATE refresh_tokens SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL',
-      [providedHash],
-    );
+    // Delete rather than revoke: `revoked_at` means "rotated", so replaying a
+    // logged-out token is just an unknown token, not a sign of theft.
+    await pool.query('DELETE FROM refresh_tokens WHERE token_hash = $1 AND revoked_at IS NULL', [
+      providedHash,
+    ]);
     return reply.code(204).send();
   });
 

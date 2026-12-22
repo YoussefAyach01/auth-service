@@ -101,6 +101,48 @@ async function main() {
   });
   await expectStatus(refreshAfterLogout, 401, 'POST /refresh (after logout)');
 
+  // Reuse detection: replaying a rotated token ends every session of that user.
+  const post = (path: string, body: unknown) =>
+    fetch(`${BASE_URL}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  const signIn = async () => {
+    const res = await post('/login', { email, password });
+    await expectStatus(res, 200, 'POST /login (session)');
+    return ((await res.json()) as { refreshToken: string }).refreshToken;
+  };
+  const rotate = async (token: string) => {
+    const res = await post('/refresh', { refreshToken: token });
+    await expectStatus(res, 200, 'POST /refresh (rotate)');
+    return ((await res.json()) as { refreshToken: string }).refreshToken;
+  };
+  const rejected = async (token: string, label: string) =>
+    expectStatus(await post('/refresh', { refreshToken: token }), 401, label);
+
+  const stolen = await signIn();
+  const otherDevice = await signIn();
+  const newest = await rotate(stolen);
+  await rejected(stolen, 'replay of rotated token');
+  await rejected(newest, 'newest token after reuse');
+  await rejected(otherDevice, 'second session after reuse');
+
+  // A logged-out token is not treated as theft: other sessions survive.
+  const loggedOut = await signIn();
+  const survivor = await signIn();
+  await expectStatus(await post('/logout', { refreshToken: loggedOut }), 204, 'POST /logout');
+  await rejected(loggedOut, 'replay after logout');
+  await rotate(survivor);
+
+  // Two simultaneous refreshes of one token must not both succeed.
+  for (let i = 0; i < 5; i++) {
+    const token = await signIn();
+    const results = await Promise.all([1, 2].map(() => post('/refresh', { refreshToken: token })));
+    const ok = results.filter((r) => r.status === 200).length;
+    if (ok > 1) throw new Error(`parallel refresh: ${ok} requests succeeded`);
+  }
+
   console.log('All smoke tests passed.');
 }
 
