@@ -30,6 +30,14 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
       - run: echo "JWT_ACCESS_SECRET=$(openssl rand -hex 32)" > .env
+      # The smoke test signs in more often than the default login limit (5 per minute) allows.
+      - run: |
+          cat > docker-compose.override.yml <<'YML'
+          services:
+            app:
+              environment:
+                LOGIN_RATE_LIMIT_MAX: 100
+          YML
       - run: docker compose up --build -d
       - run: npm ci
       - run: curl --retry 20 --retry-delay 2 --retry-all-errors -fsS http://localhost:3000/health
