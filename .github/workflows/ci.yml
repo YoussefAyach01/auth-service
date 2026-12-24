@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+
+  smoke:
+    # Runs the real API and its database in Docker, then the smoke test against it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: echo "JWT_ACCESS_SECRET=$(openssl rand -hex 32)" > .env
+      - run: docker compose up --build -d
+      - run: npm ci
+      - run: curl --retry 20 --retry-delay 2 --retry-all-errors -fsS http://localhost:3000/health
+      - run: npm test
+      - if: failure()
+        run: docker compose logs
